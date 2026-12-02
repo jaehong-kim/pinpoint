@@ -32,6 +32,7 @@ import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.ref.WeakReference;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -54,6 +55,7 @@ public class PlainClassLoaderHandler implements ClassInjector {
 
     // TODO remove static field
     private static final ConcurrentMap<ClassLoader, ClassLoaderAttachment> classLoaderAttachment = new ConcurrentWeakHashMap<>();
+
 
 
     private final PluginConfig pluginConfig;
@@ -219,7 +221,16 @@ public class PlainClassLoaderHandler implements ClassInjector {
             if (meetsRequirement(classMetadata.getClassName(), classLoader)) {
                 ClassLoadingChecker classLoadingChecker = new ClassLoadingChecker();
                 classLoadingChecker.isFirstLoad(classMetadata.getClassName());
-                define0(classLoader, attachment, classMetadata, classEntryMap, classLoadingChecker);
+                try {
+                    define0(classLoader, attachment, classMetadata, classEntryMap, classLoadingChecker);
+                } catch (RuntimeException | LinkageError e) {
+                    // The failure of a class must not stop the definition of the other classes in the plugin jar.
+                    logger.warn("Failed to define plugin class {} with classLoader {}. pluginJar:{} Caused by:{}",
+                            classMetadata.getClassName(), classLoader, pluginConfig.getPluginJarURLExternalForm(), e.getMessage());
+                    if (isDebug) {
+                        logger.debug("Failed to define plugin class {}", classMetadata.getClassName(), e);
+                    }
+                }
             }
         }
     }
@@ -267,10 +278,17 @@ public class PlainClassLoaderHandler implements ClassInjector {
         if (superName != null && !"java.lang.Object".equals(superName)) {
             if (!isSkipClass(superName, classLoader, classLoadingChecker)) {
                 SimpleClassMetadata superClassBinary = classMetaMap.get(superName);
-                if (isDebug) {
-                    logger.debug("superClass dependency define super:{} ori:{}", superClassBinary.getClassName(), currentClass.getClassName());
+                if (superClassBinary == null) {
+                    // not in this plugin jar. The class loader resolves it when the current class is defined.
+                    if (isDebug) {
+                        logger.debug("superClass not found in plugin jar. super:{} ori:{}", superName, currentClass.getClassName());
+                    }
+                } else {
+                    if (isDebug) {
+                        logger.debug("superClass dependency define super:{} ori:{}", superClassBinary.getClassName(), currentClass.getClassName());
+                    }
+                    define0(classLoader, attachment, superClassBinary, classMetaMap, classLoadingChecker);
                 }
-                define0(classLoader, attachment, superClassBinary, classMetaMap, classLoadingChecker);
             }
         }
 
@@ -279,12 +297,16 @@ public class PlainClassLoaderHandler implements ClassInjector {
             if (!isSkipClass(interfaceName, classLoader, classLoadingChecker)) {
                 SimpleClassMetadata interfaceClassBinary = classMetaMap.get(interfaceName);
                 if (interfaceClassBinary == null) {
-                    throw new PinpointException(interfaceName + " not found");
+                    // not in this plugin jar. The class loader resolves it when the current class is defined.
+                    if (isDebug) {
+                        logger.debug("interface not found in plugin jar. interface:{} ori:{}", interfaceName, currentClass.getClassName());
+                    }
+                } else {
+                    if (isDebug) {
+                        logger.debug("interface dependency define interface:{} ori:{}", interfaceClassBinary.getClassName(), currentClass.getClassName());
+                    }
+                    define0(classLoader, attachment, interfaceClassBinary, classMetaMap, classLoadingChecker);
                 }
-                if (isDebug) {
-                    logger.debug("interface dependency define interface:{} ori:{}", interfaceClassBinary.getClassName(), interfaceClassBinary.getClassName());
-                }
-                define0(classLoader, attachment, interfaceClassBinary, classMetaMap, classLoadingChecker);
             }
         }
 
@@ -325,7 +347,9 @@ public class PlainClassLoaderHandler implements ClassInjector {
 
         private final ConcurrentMap<String, PluginLock> pluginLock = new ConcurrentHashMap<>();
 
-        private final ConcurrentMap<String, Class<?>> classCache = new ConcurrentHashMap<>();
+        // A Class refers to its class loader strongly.
+        // A strong reference to the Class would keep the weak key (class loader) of classLoaderAttachment alive.
+        private final ConcurrentMap<String, WeakReference<Class<?>>> classCache = new ConcurrentHashMap<>();
 
         public PluginLock getPluginLock(String jarFile) {
             final PluginLock exist = this.pluginLock.get(jarFile);
@@ -342,7 +366,7 @@ public class PlainClassLoaderHandler implements ClassInjector {
         }
 
         public void putClass(String className, Class<?> clazz) {
-            final Class<?> duplicatedClass = this.classCache.putIfAbsent(className, clazz);
+            final WeakReference<Class<?>> duplicatedClass = this.classCache.putIfAbsent(className, new WeakReference<Class<?>>(clazz));
             if (duplicatedClass != null) {
                 if (logger.isWarnEnabled()) {
                     logger.warn("duplicated pluginClass {}", className);
@@ -351,7 +375,11 @@ public class PlainClassLoaderHandler implements ClassInjector {
         }
 
         public Class<?> getClass(String className) {
-            return this.classCache.get(className);
+            final WeakReference<Class<?>> reference = this.classCache.get(className);
+            if (reference == null) {
+                return null;
+            }
+            return reference.get();
         }
 
         public boolean containsClass(String className) {
